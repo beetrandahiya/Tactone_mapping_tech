@@ -1,0 +1,240 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Tactone JSON Viewer (Exact)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    .row { display: flex; gap: 16px; align-items: flex-start; }
+    .panel { width: 520px; }
+    textarea {
+      width: 100%;
+      height: 420px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+    }
+    canvas { border: 1px solid #ccc; background: #fff; }
+    label { display: block; margin: 10px 0 6px; font-weight: 700; }
+    .hint { color: #444; font-size: 12px; line-height: 1.4; }
+    .error { color: #b00020; white-space: pre-wrap; }
+    .ok { color: #0b6; }
+    .btnrow { display: flex; gap: 8px; flex-wrap: wrap; }
+    button { padding: 8px 10px; }
+  </style>
+</head>
+<body>
+  <h2>Tactone JSON Viewer (Exact geometry)</h2>
+  <div class="hint">
+    Paste JSON (must contain <b>nodes[]</b> and <b>edges[]</b>). Viewer draws exactly the coordinates.
+  </div>
+
+  <div class="row">
+    <div class="panel">
+      <label>Graph JSON</label>
+      <textarea id="jsonText" placeholder='Paste JSON here...'></textarea>
+
+      <div class="btnrow">
+        <button id="renderBtn">Render</button>
+        <input type="file" id="jsonFile" accept="application/json" />
+        <button id="downloadBtn" disabled>Download JSON</button>
+      </div>
+
+      <div id="status" class="hint"></div>
+      <div id="errors" class="error"></div>
+
+      <label>Optional background (PNG/JPG/SVG)</label>
+      <input type="file" id="bgFile" accept="image/*,.svg" />
+
+      <div class="hint" style="margin-top:10px;">
+        Hover nodes to highlight and show ID.
+      </div>
+    </div>
+
+    <div>
+      <canvas id="c" width="1400" height="1110"></canvas>
+    </div>
+  </div>
+
+<script>
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+
+  let graph = null;
+  let bgImage = null;
+  let hoverNodeId = null;
+
+  function setOk(msg) {
+    document.getElementById("errors").textContent = "";
+    document.getElementById("status").innerHTML = `<span class="ok">OK</span> ${msg}`;
+  }
+  function setErr(msg) {
+    document.getElementById("status").textContent = "";
+    document.getElementById("errors").textContent = String(msg);
+  }
+
+  function parseGraph(text) {
+    let g;
+    try { g = JSON.parse(text); }
+    catch (e) { throw new Error("JSON parse error: " + e.message); }
+
+    if (!g || typeof g !== "object") throw new Error("JSON must be an object.");
+    if (!Array.isArray(g.nodes)) throw new Error("Missing nodes[] array.");
+    if (!Array.isArray(g.edges)) throw new Error("Missing edges[] array.");
+
+    for (const n of g.nodes) {
+      if (!n.id) throw new Error("A node is missing id.");
+      if (typeof n.x !== "number" || typeof n.y !== "number") throw new Error(`Node ${n.id} needs numeric x,y.`);
+    }
+    for (const e of g.edges) {
+      if (!e.from || !e.to) throw new Error("An edge is missing from/to.");
+    }
+    return g;
+  }
+
+  function drawGraph(g) {
+    // resize to declared source size if present
+    const W = g.source?.width || canvas.width;
+    const H = g.source?.height || canvas.height;
+    if (canvas.width !== W || canvas.height !== H) {
+      canvas.width = W;
+      canvas.height = H;
+    }
+
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    // background
+    if (bgImage) {
+      ctx.globalAlpha = 0.85;
+      ctx.drawImage(bgImage, 0, 0);
+      ctx.globalAlpha = 1;
+    } else {
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+
+    const nodesById = new Map(g.nodes.map(n => [n.id, n]));
+
+    // edges first
+    for (const e of g.edges) {
+      const a = nodesById.get(e.from);
+      const b = nodesById.get(e.to);
+      if (!a || !b) continue;
+
+      ctx.strokeStyle = e.stroke || "#1875FF";
+      ctx.lineWidth = e.stroke_width_px || 3;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+    }
+
+    // nodes on top
+    for (const n of g.nodes) {
+      const fill = n.fill || (
+        n.role === "destination" ? "#00C735" :
+        n.role === "boundary" ? "#FF0000" :
+        "#1875FF"
+      );
+
+      const r = n.r_px || (n.role === "decision" ? 10 : 9);
+
+      ctx.fillStyle = fill;
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (n.id === hoverNodeId) {
+        ctx.strokeStyle = "#FF00FF";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, r + 7, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.font = "12px system-ui";
+        const text = n.id;
+        const tw = ctx.measureText(text).width;
+        const tx = n.x + 14, ty = n.y - 10;
+
+        ctx.fillStyle = "rgba(255,255,255,0.92)";
+        ctx.fillRect(tx - 3, ty - 12, tw + 6, 14);
+        ctx.fillStyle = "#111";
+        ctx.fillText(text, tx, ty);
+      }
+    }
+  }
+
+  function getMouseXY(ev) {
+    const rect = canvas.getBoundingClientRect();
+    const x = (ev.clientX - rect.left) * (canvas.width / rect.width);
+    const y = (ev.clientY - rect.top) * (canvas.height / rect.height);
+    return { x, y };
+  }
+
+  canvas.addEventListener("mousemove", (ev) => {
+    if (!graph) return;
+    const { x, y } = getMouseXY(ev);
+
+    let best = null, bestD = Infinity;
+    for (const n of graph.nodes) {
+      const d = Math.hypot(n.x - x, n.y - y);
+      if (d < bestD && d < 14) { best = n; bestD = d; }
+    }
+    hoverNodeId = best ? best.id : null;
+    drawGraph(graph);
+  });
+
+  document.getElementById("renderBtn").addEventListener("click", () => {
+    try {
+      const txt = document.getElementById("jsonText").value.trim();
+      graph = parseGraph(txt);
+      drawGraph(graph);
+      document.getElementById("downloadBtn").disabled = false;
+      setOk(`Rendered ${graph.nodes.length} nodes, ${graph.edges.length} edges.`);
+    } catch (e) {
+      setErr(e.message);
+    }
+  });
+
+  document.getElementById("jsonFile").addEventListener("change", async (ev) => {
+    try {
+      const f = ev.target.files?.[0];
+      if (!f) return;
+      const text = await f.text();
+      document.getElementById("jsonText").value = text;
+      graph = parseGraph(text);
+      drawGraph(graph);
+      document.getElementById("downloadBtn").disabled = false;
+      setOk(`Loaded file → ${graph.nodes.length} nodes, ${graph.edges.length} edges.`);
+    } catch (e) {
+      setErr(e.message);
+    }
+  });
+
+  document.getElementById("downloadBtn").addEventListener("click", () => {
+    if (!graph) return;
+    const blob = new Blob([JSON.stringify(graph, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "tactone_graph.json";
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  document.getElementById("bgFile").addEventListener("change", async (ev) => {
+    const f = ev.target.files?.[0];
+    if (!f) return;
+    const url = URL.createObjectURL(f);
+    const im = new Image();
+    im.onload = () => {
+      bgImage = im;
+      if (graph) drawGraph(graph);
+    };
+    im.decoding = "async";
+    im.src = url;
+  });
+</script>
+</body>
+</html>

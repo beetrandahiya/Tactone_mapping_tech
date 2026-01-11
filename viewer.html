@@ -1,0 +1,416 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Tactone SVG → JSON → Canvas (Exact)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    .row { display: flex; gap: 16px; align-items: flex-start; }
+    .panel { width: 520px; }
+    textarea { width: 100%; height: 360px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    canvas { border: 1px solid #ccc; background: #fff; }
+    .hint { color: #444; font-size: 12px; line-height: 1.4; }
+    .error { color: #b00020; white-space: pre-wrap; }
+    .ok { color: #0b6; }
+    label { display: block; margin: 8px 0 4px; font-weight: 600; }
+    .btnrow { display:flex; gap:8px; flex-wrap:wrap; margin-top: 8px; }
+    button { padding: 8px 10px; }
+  </style>
+</head>
+<body>
+  <h2>Tactone SVG → JSON → Canvas (Exact geometry)</h2>
+  <div class="hint">
+    This importer reads <b>&lt;circle&gt;</b> as nodes and <b>blue &lt;line&gt;</b> as edges.  
+    It does <b>no</b> corridor reconstruction, lane offsets, or masking — it draws exactly what’s in the SVG.
+  </div>
+
+  <div class="row">
+    <div class="panel">
+      <label>Upload SVG (your Node-map.svg)</label>
+      <input type="file" id="svgFile" accept=".svg,image/svg+xml" />
+
+      <div class="btnrow">
+        <button id="downloadJsonBtn" disabled>Download JSON</button>
+        <button id="loadJsonBtn">Render JSON from textarea</button>
+      </div>
+
+      <label>Generated / Loaded JSON</label>
+      <textarea id="jsonText" placeholder="Upload SVG to generate JSON, or paste JSON here and click Render JSON."></textarea>
+
+      <div id="status" class="hint"></div>
+      <div id="errors" class="error"></div>
+
+      <div class="hint" style="margin-top:12px;">
+        <b>Role inference (editable):</b><br/>
+        - Blue circles (#1875FF/#1975FF): decision (r=10 => major, r=5 => minor)<br/>
+        - Green circles (#00C735): destination<br/>
+        - Red circles (#FF0000/#F00000): boundary
+      </div>
+    </div>
+
+    <div>
+      <canvas id="c" width="1400" height="1110"></canvas>
+      <div class="hint">Hover nodes to highlight and see ID.</div>
+    </div>
+  </div>
+
+<script>
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+
+  let graph = null;
+  let hoverNodeId = null;
+
+  // --- Color normalization helpers ---
+  function normHex(c) {
+    if (!c) return null;
+    c = c.trim();
+    // already like #RRGGBB
+    if (/^#[0-9a-fA-F]{6}$/.test(c)) return c.toUpperCase();
+    // handle named colors lightly
+    if (c.toLowerCase() === "white") return "#FFFFFF";
+    if (c.toLowerCase() === "black") return "#000000";
+    return c;
+  }
+
+  const COLORS = {
+    BLUE1: "#1875FF",
+    BLUE2: "#1975FF",
+    GREEN: "#00C735",
+    RED1: "#FF0000",
+    RED2: "#F00000"
+  };
+
+  function roleFromCircle(fill, r) {
+    fill = normHex(fill);
+    if (fill === COLORS.GREEN) return { role: "destination", subtype: "door", importance: "major" };
+    if (fill === COLORS.RED1 || fill === COLORS.RED2) return { role: "boundary", subtype: "entrance_or_transition", importance: "major" };
+    if (fill === COLORS.BLUE1 || fill === COLORS.BLUE2) {
+      if (Number(r) >= 9) return { role: "decision", subtype: "junction", importance: "major" };
+      return { role: "decision", subtype: "junction", importance: "minor" };
+    }
+    // fallback
+    return { role: "decision", subtype: "unknown", importance: (Number(r) >= 9 ? "major" : "minor") };
+  }
+
+  // --- Distance helpers ---
+  function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+
+  function stableSortNodes(nodes) {
+    // stable ordering: top-to-bottom then left-to-right
+    return nodes.slice().sort((A, B) => (A.y - B.y) || (A.x - B.x));
+  }
+
+  function assignIds(nodes) {
+    const buckets = {
+      boundary: [],
+      destination: [],
+      decision_major: [],
+      decision_minor: []
+    };
+
+    for (const n of nodes) {
+      if (n.role === "boundary") buckets.boundary.push(n);
+      else if (n.role === "destination") buckets.destination.push(n);
+      else {
+        if (n.importance === "major") buckets.decision_major.push(n);
+        else buckets.decision_minor.push(n);
+      }
+    }
+
+    // Sort within each bucket for stable IDs
+    for (const k of Object.keys(buckets)) buckets[k] = stableSortNodes(buckets[k]);
+
+    let iB = 1, iDst = 1, iDM = 1, iDi = 1;
+
+    for (const n of buckets.boundary) n.id = `BND_${String(iB++).padStart(3,"0")}`;
+    for (const n of buckets.destination) n.id = `DST_${String(iDst++).padStart(3,"0")}`;
+    for (const n of buckets.decision_major) n.id = `DEC_${String(iDM++).padStart(3,"0")}`;
+    for (const n of buckets.decision_minor) n.id = `INT_${String(iDi++).padStart(3,"0")}`;
+
+    return nodes;
+  }
+
+  function nearestNode(nodes, pt, epsPx = 10) {
+    let best = null;
+    let bestD = Infinity;
+    for (const n of nodes) {
+      const d = Math.hypot(n.x - pt.x, n.y - pt.y);
+      if (d < bestD) { bestD = d; best = n; }
+    }
+    return (bestD <= epsPx) ? { node: best, d: bestD } : { node: null, d: bestD };
+  }
+
+  // --- SVG parsing (circles + BLUE lines) ---
+  function parseSvgToGraph(svgText) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(svgText, "image/svg+xml");
+
+    const svg = doc.querySelector("svg");
+    if (!svg) throw new Error("No <svg> root found.");
+
+    const widthAttr = svg.getAttribute("width");
+    const heightAttr = svg.getAttribute("height");
+    const viewBoxAttr = svg.getAttribute("viewBox");
+
+    const width = widthAttr ? Number(widthAttr) : 1400;
+    const height = heightAttr ? Number(heightAttr) : 1110;
+
+    let viewBox = { minX: 0, minY: 0, w: width, h: height };
+    if (viewBoxAttr) {
+      const parts = viewBoxAttr.trim().split(/\s+/).map(Number);
+      if (parts.length === 4 && parts.every(Number.isFinite)) {
+        viewBox = { minX: parts[0], minY: parts[1], w: parts[2], h: parts[3] };
+      }
+    }
+
+    // 1) Nodes from circles
+    const circleEls = Array.from(doc.querySelectorAll("circle"));
+    let nodes = circleEls.map((c) => {
+      const x = Number(c.getAttribute("cx"));
+      const y = Number(c.getAttribute("cy"));
+      const r = Number(c.getAttribute("r"));
+      const fill = normHex(c.getAttribute("fill"));
+      const meta = roleFromCircle(fill, r);
+
+      return {
+        id: null,          // assigned later
+        x, y,
+        r_px: r,
+        fill,
+        role: meta.role,
+        subtype: meta.subtype,
+        importance: meta.importance,
+        label: ""          // you can fill later (room code etc.)
+      };
+    }).filter(n => Number.isFinite(n.x) && Number.isFinite(n.y) && Number.isFinite(n.r_px));
+
+    nodes = assignIds(nodes);
+
+    // 2) Edges from BLUE lines
+    const lineEls = Array.from(doc.querySelectorAll("line"));
+    const edges = [];
+
+    const blueStrokes = new Set([COLORS.BLUE1, COLORS.BLUE2]);
+
+    // If an endpoint doesn't match a circle, create a tiny implicit node.
+    function ensureNodeAt(pt, impliedRole = "decision") {
+      const hit = nearestNode(nodes, pt, 8);
+      if (hit.node) return hit.node;
+
+      // Create implicit intersection node
+      const newNode = {
+        id: null,
+        x: pt.x, y: pt.y,
+        r_px: 5,
+        fill: COLORS.BLUE1,
+        role: impliedRole,
+        subtype: "implicit",
+        importance: "minor",
+        label: ""
+      };
+      nodes.push(newNode);
+      // Re-assign IDs only for implicit additions (cheap enough for this size)
+      assignIds(nodes);
+      // find it again
+      const hit2 = nearestNode(nodes, pt, 0.1);
+      return hit2.node || newNode;
+    }
+
+    let edgeCounter = 1;
+
+    for (const ln of lineEls) {
+      const stroke = normHex(ln.getAttribute("stroke"));
+      if (!blueStrokes.has(stroke)) continue;
+
+      const x1 = Number(ln.getAttribute("x1"));
+      const y1 = Number(ln.getAttribute("y1"));
+      const x2 = Number(ln.getAttribute("x2"));
+      const y2 = Number(ln.getAttribute("y2"));
+      const sw = Number(ln.getAttribute("stroke-width") || "3");
+
+      if (![x1,y1,x2,y2].every(Number.isFinite)) continue;
+
+      const a = ensureNodeAt({x:x1, y:y1});
+      const b = ensureNodeAt({x:x2, y:y2});
+
+      if (!a || !b || a.id === b.id) continue;
+
+      // Deduplicate identical edges (same endpoints + stroke width)
+      const key = `${a.id}__${b.id}__${sw}__${stroke}`;
+      const keyRev = `${b.id}__${a.id}__${sw}__${stroke}`;
+      if (edges.some(e => e._key === key || e._key === keyRev)) continue;
+
+      edges.push({
+        id: `E_${String(edgeCounter++).padStart(3,"0")}`,
+        from: a.id,
+        to: b.id,
+        stroke,
+        stroke_width_px: sw,
+        kind: "svg_line",
+        bidirectional: true,
+        _key: key
+      });
+    }
+
+    // remove helper key
+    for (const e of edges) delete e._key;
+
+    return {
+      format: "tactone_svg_graph_v1",
+      source: {
+        type: "svg",
+        width, height,
+        viewBox,
+      },
+      coordinate_system: {
+        // keep distances optional; you can calibrate later
+        pixels_to_m: 0.016,   // placeholder; replace with calibrated value
+      },
+      nodes,
+      edges
+    };
+  }
+
+  // --- Renderer (draw exactly what JSON says) ---
+  function drawGraph(g) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    // White background
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    const nodesById = new Map(g.nodes.map(n => [n.id, n]));
+
+    // Draw edges EXACT (no fat corridor bodies, no offsets)
+    for (const e of g.edges) {
+      const a = nodesById.get(e.from);
+      const b = nodesById.get(e.to);
+      if (!a || !b) continue;
+
+      ctx.strokeStyle = e.stroke || "#1875FF";
+      ctx.lineWidth = e.stroke_width_px || 3;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+    }
+
+    // Draw nodes EXACT-ish (use their svg radius + fill)
+    for (const n of g.nodes) {
+      ctx.fillStyle = n.fill || "#1875FF";
+      const r = n.r_px || 6;
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, r, 0, Math.PI*2);
+      ctx.fill();
+
+      if (n.id === hoverNodeId) {
+        ctx.strokeStyle = "#FF00FF";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, r + 7, 0, Math.PI*2);
+        ctx.stroke();
+
+        ctx.fillStyle = "rgba(255,255,255,0.92)";
+        ctx.fillRect(n.x + 10, n.y - 18, 140, 18);
+        ctx.fillStyle = "#111";
+        ctx.font = "12px system-ui";
+        ctx.fillText(n.id, n.x + 14, n.y - 5);
+      }
+    }
+  }
+
+  function loadGraphFromTextarea() {
+    const txt = document.getElementById("jsonText").value.trim();
+    if (!txt) throw new Error("Textarea is empty.");
+    const g = JSON.parse(txt);
+
+    if (!g.nodes || !g.edges) throw new Error("JSON must contain nodes[] and edges[].");
+    return g;
+  }
+
+  function setStatusOk(msg) {
+    document.getElementById("errors").textContent = "";
+    document.getElementById("status").innerHTML = `<span class="ok">OK</span> ${msg}`;
+  }
+  function setError(err) {
+    document.getElementById("status").textContent = "";
+    document.getElementById("errors").textContent = String(err?.message || err);
+  }
+
+  // --- UI wiring ---
+  document.getElementById("svgFile").addEventListener("change", async (ev) => {
+    try {
+      const f = ev.target.files?.[0];
+      if (!f) return;
+
+      const svgText = await f.text();
+      const g = parseSvgToGraph(svgText);
+
+      // Resize canvas to SVG size
+      const W = g.source?.width || 1400;
+      const H = g.source?.height || 1110;
+      canvas.width = W;
+      canvas.height = H;
+
+      graph = g;
+      document.getElementById("jsonText").value = JSON.stringify(graph, null, 2);
+      drawGraph(graph);
+
+      document.getElementById("downloadJsonBtn").disabled = false;
+      setStatusOk(`Imported SVG → ${graph.nodes.length} nodes, ${graph.edges.length} edges (canvas ${W}×${H}).`);
+    } catch (e) {
+      setError(e);
+    }
+  });
+
+  document.getElementById("downloadJsonBtn").addEventListener("click", () => {
+    if (!graph) return;
+    const blob = new Blob([JSON.stringify(graph, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "tactone_graph_from_svg.json";
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  document.getElementById("loadJsonBtn").addEventListener("click", () => {
+    try {
+      const g = loadGraphFromTextarea();
+      graph = g;
+
+      // Resize canvas
+      const W = g.source?.width || 1400;
+      const H = g.source?.height || 1110;
+      canvas.width = W;
+      canvas.height = H;
+
+      drawGraph(graph);
+      document.getElementById("downloadJsonBtn").disabled = false;
+      setStatusOk(`Rendered JSON → ${g.nodes.length} nodes, ${g.edges.length} edges.`);
+    } catch (e) {
+      setError(e);
+    }
+  });
+
+  canvas.addEventListener("mousemove", (ev) => {
+    if (!graph) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = (ev.clientX - rect.left) * (canvas.width / rect.width);
+    const y = (ev.clientY - rect.top) * (canvas.height / rect.height);
+
+    let best = null;
+    let bestD = Infinity;
+    for (const n of graph.nodes) {
+      const d = Math.hypot(n.x - x, n.y - y);
+      if (d < bestD && d < 14) { best = n; bestD = d; }
+    }
+    hoverNodeId = best ? best.id : null;
+    drawGraph(graph);
+  });
+</script>
+</body>
+</html>
